@@ -39,6 +39,7 @@ import {
 import { accountNumber, customerId, loanId } from "../../common/utils/id";
 import { Prisma } from "@prisma/client";
 import { EventBusService } from "../event/event-bus.service";
+import { RecomputeOutstandingDto } from "./dto/recompute-outstanding.dto";
 
 @Injectable()
 export class LoansService {
@@ -460,7 +461,7 @@ export class LoansService {
           disbursedAmount: 0,
           interestAmount: totalInterest,
           totalCollected: 0,
-          remainingBalance: 0,
+          remainingBalance: input.requestedAmount,
         },
       });
 
@@ -1214,6 +1215,9 @@ export class LoansService {
       startDate: disbursedDateISO, // ← anchor to disbursement
     });
 
+    const totalInterest = schedule.totalInterest;
+    const totalPayable = roundTo(disbursedAmount + totalInterest);
+
     await this.prisma.$transaction(async (tx) => {
       // ---- Update loan ----
       await tx.loan.update({
@@ -1222,7 +1226,7 @@ export class LoansService {
           status: "Active",
           disbursedAmount,
           processingFee: deductedFee, // persist the final deducted fee
-          outstandingBalance: disbursedAmount,
+          outstandingBalance: totalPayable, // if you track outstanding principal + interest
           disbursedDate: now,
           disbursedById: officerId,
         },
@@ -1252,9 +1256,6 @@ export class LoansService {
           },
         });
       }
-
-      const totalInterest = schedule.totalInterest;
-      const totalPayable = disbursedAmount + totalInterest;
 
       // ---- Update / create linked account ----
       if (loan.accountId) {
@@ -1865,10 +1866,22 @@ export class LoansService {
     //    (it's a fee, not part of the contractual outstanding)
     // -------------------------------------------------------------------------
     const newTotalPaid = roundTo(Number(loan.totalPaidAmount) + amount);
+    // const newOutstanding = roundTo(
+    //   Math.max(0, Number(loan.outstandingBalance) - amountForInstallments),
+    // );
+
+    // const principalInterestPaid = roundTo(
+    //   alloc.principalAllocated + alloc.interestAllocated,
+    // );
+    // const newOutstanding = roundTo(
+    //   Math.max(0, Number(loan.outstandingBalance) - principalInterestPaid),
+    // );
     const newOutstanding = roundTo(
-      Math.max(0, Number(loan.outstandingBalance) - amountForInstallments),
+      Math.max(0, Number(loan.outstandingBalance) - amount),
     );
-    const isFullySettled = newOutstanding <= 0 && penaltyAfter <= 0;
+
+    // const isFullySettled = newOutstanding <= 0 && penaltyAfter <= 0;
+    const isFullySettled = newOutstanding <= 0;
 
     // Any overdue installments after allocation?
     const hasRemainingOverdue = installmentsForAlloc.some(
@@ -1994,10 +2007,7 @@ export class LoansService {
           where: { id: loan.accountId },
           data: {
             totalCollected: { increment: amount },
-            remainingBalance:
-              newTotalPaid >= Number(loan.outstandingBalance)
-                ? 0
-                : newOutstanding,
+            remainingBalance: newOutstanding,
           },
         });
       }
@@ -2533,6 +2543,164 @@ export class LoansService {
   }
 
   // ---------------------------------------------------------------------------
+  // Maintenance: recompute outstandingBalance from the installment ledger
+  // ---------------------------------------------------------------------------
+  async recomputeAllOutstanding(dto: RecomputeOutstandingDto): Promise<{
+    total: number;
+    changed: number;
+    skipped: number;
+    dryRun: boolean;
+    changes: Array<{
+      loanId: string;
+      loanNumber: string;
+      status: string;
+      oldOutstanding: number;
+      newOutstanding: number;
+      oldAccountRemaining: number | null;
+      penaltyAmount: number;
+      delta: number;
+    }>;
+  }> {
+    const dryRun = dto.dryRun ?? false;
+    const syncAccount = dto.syncAccount ?? true;
+
+    const where: any = {};
+    if (dto.statuses && dto.statuses.length > 0) {
+      where.status = { in: dto.statuses };
+    }
+
+    const loans = await this.prisma.loan.findMany({
+      where,
+      include: {
+        account: true,
+        installments: true,
+      },
+    });
+
+    const changes: Array<{
+      loanId: string;
+      loanNumber: string;
+      status: string;
+      oldOutstanding: number;
+      newOutstanding: number;
+      oldAccountRemaining: number | null;
+      penaltyAmount: number;
+      delta: number;
+    }> = [];
+
+    let changed = 0;
+    let skipped = 0;
+
+    for (const loan of loans) {
+      // Closed loans: outstanding must be 0
+      const isClosed = ["Settled", "Early_Settled", "Rejected"].includes(
+        loan.status,
+      );
+
+      let newOutstanding: number;
+
+      if (isClosed) {
+        newOutstanding = 0;
+      } else if (!loan.disbursedAmount || Number(loan.disbursedAmount) <= 0) {
+        // Pre-disbursement: outstanding = requestedAmount (no penalty yet)
+        newOutstanding = roundTo(Number(loan.requestedAmount));
+      } else {
+        // Disbursed, not closed:
+        // outstanding = Σ (principal - paidPrincipal) + (interest - paidInterest)
+        //             + penaltyAmount
+        //             + Σ unpaid installment lateFee
+        //
+        // Note: installment.remainingAmount already includes
+        // principal + interest + lateFee (unpaid), so we can use it directly
+        // minus any paid principal/interest that isn't reflected there.
+        //
+        // Safe formula: sum remainingAmount over unpaid installments
+        //               + loan.penaltyAmount
+        const installmentsRemaining = (loan.installments ?? []).reduce(
+          (sum, inst) => {
+            if (inst.status === "Paid" && Number(inst.remainingAmount) <= 0) {
+              return sum;
+            }
+            return sum + Number(inst.remainingAmount);
+          },
+          0,
+        );
+
+        const penalty = roundTo(Number(loan.penaltyAmount ?? 0));
+
+        newOutstanding = roundTo(installmentsRemaining + penalty);
+      }
+
+      const oldOutstanding = roundTo(Number(loan.outstandingBalance));
+      const oldAccountRemaining = loan.account
+        ? roundTo(Number(loan.account.remainingBalance))
+        : null;
+
+      const delta = roundTo(newOutstanding - oldOutstanding);
+
+      const needsLoanFix = Math.abs(delta) > 0.005; // half-cent tolerance
+      const needsAccountFix =
+        syncAccount &&
+        loan.account &&
+        Math.abs(roundTo(newOutstanding - (oldAccountRemaining ?? 0))) > 0.005;
+
+      if (!needsLoanFix && !needsAccountFix) {
+        skipped++;
+        continue;
+      }
+
+      changes.push({
+        loanId: loan.id,
+        loanNumber: loan.loanNumber,
+        status: loan.status,
+        oldOutstanding,
+        newOutstanding,
+        oldAccountRemaining,
+        penaltyAmount: roundTo(Number(loan.penaltyAmount ?? 0)),
+        delta,
+      });
+
+      if (!dryRun) {
+        await this.prisma.$transaction(async (tx) => {
+          if (needsLoanFix) {
+            await tx.loan.update({
+              where: { id: loan.id },
+              data: { outstandingBalance: newOutstanding },
+            });
+          }
+          if (needsAccountFix && loan.account) {
+            await tx.loanAccount.update({
+              where: { id: loan.account.id },
+              data: { remainingBalance: newOutstanding },
+            });
+          }
+        });
+      }
+
+      changed++;
+    }
+
+    if (!dryRun && changed > 0) {
+      await this.eventBus.publish({
+        type: "loans.changed",
+        payload: { action: "outstanding_recomputed", changed },
+      });
+      await this.eventBus.publish({
+        type: "stats.changed",
+        payload: {},
+      });
+    }
+
+    return {
+      total: loans.length,
+      changed,
+      skipped,
+      dryRun,
+      changes,
+    };
+  }
+
+  // ---------------------------------------------------------------------------
   // Helpers
   // ---------------------------------------------------------------------------
   private toPaymentRecord(payment: any): PaymentRecord {
@@ -2690,9 +2858,7 @@ export class LoansService {
       // Totals
       totalPaidAmount: Number(loan.totalPaidAmount),
       totalInterest: Number(loan.account?.interestAmount ?? loan.totalInterest),
-      outstandingBalance: Number(
-        loan.account?.remainingBalance ?? loan.outstandingBalance,
-      ),
+      outstandingBalance: Number(loan.outstandingBalance),
 
       // Next Due
       nextDueDate,
@@ -2740,9 +2906,7 @@ export class LoansService {
       interestRatePerAnnum: Number(loan.interestRatePerAnnum),
       totalInterest: Number(loan.account?.interestAmount ?? loan.totalInterest),
       totalPaidAmount: Number(loan.totalPaidAmount),
-      outstandingBalance: Number(
-        loan.account?.remainingBalance ?? loan.outstandingBalance,
-      ),
+      outstandingBalance: Number(loan.outstandingBalance),
       processingFee: Number(loan.processingFee),
       earlySettlementPenaltyPercent: Number(loan.earlySettlementPenaltyPercent),
       nextDueDate,

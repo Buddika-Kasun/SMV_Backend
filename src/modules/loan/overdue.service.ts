@@ -80,6 +80,60 @@ export class OverdueService {
   // ---------------------------------------------------------------------------
   // Cron 2 — Daily penalty accrual (07:05 Asia/Colombo, right after Cron 1)
   // ---------------------------------------------------------------------------
+  // @Cron("5 7 * * *", {
+  //   name: "overdue-penalty-accrual",
+  //   timeZone: "Asia/Colombo",
+  // })
+  // async handlePenaltyAccrual(): Promise<void> {
+  //   this.logger.log("Running daily penalty accrual...");
+
+  //   const today = todayISO();
+  //   const todayDate = new Date(today + "T00:00:00Z");
+
+  //   const overdueLoans = await this.prisma.loan.findMany({
+  //     where: { status: "Overdue" },
+  //     include: {
+  //       installments: {
+  //         orderBy: { installmentNumber: "asc" },
+  //       },
+  //     },
+  //   });
+
+  //   this.logger.log(`Processing ${overdueLoans.length} overdue loan(s)`);
+
+  //   let updated = 0;
+
+  //   for (const loan of overdueLoans) {
+  //     try {
+  //       const didUpdate = await this.accruePenaltyForLoan(loan, todayDate);
+  //       if (didUpdate) updated++;
+  //     } catch (err) {
+  //       this.logger.error(
+  //         `Penalty accrual failed for ${loan.loanNumber}: ${err}`,
+  //       );
+  //     }
+  //   }
+
+  //   this.logger.log(`Penalty accrual complete. Updated: ${updated}`);
+
+  //   if (updated > 0) {
+  //     await this.eventBus.publish({
+  //       type: "loans.changed",
+  //       payload: {
+  //         action: "penalty_accrued",
+  //         updated,
+  //         source: "penalty-cron",
+  //       },
+  //     });
+  //     await this.eventBus.publish({
+  //       type: "stats.changed",
+  //       payload: { source: "penalty-cron", updated },
+  //     });
+  //   }
+  // }
+  // ---------------------------------------------------------------------------
+  // Cron 2 — Daily penalty accrual (07:05 Asia/Colombo, right after Cron 1)
+  // ---------------------------------------------------------------------------
   @Cron("5 7 * * *", {
     name: "overdue-penalty-accrual",
     timeZone: "Asia/Colombo",
@@ -99,37 +153,120 @@ export class OverdueService {
       },
     });
 
-    this.logger.log(`Processing ${overdueLoans.length} overdue loan(s)`);
+    this.logger.log(
+      `Accruing penalty for ${overdueLoans.length} overdue loan(s)`,
+    );
 
-    let updated = 0;
+    let accrued = 0;
+    let skipped = 0;
 
     for (const loan of overdueLoans) {
-      try {
-        const didUpdate = await this.accruePenaltyForLoan(loan, todayDate);
-        if (didUpdate) updated++;
-      } catch (err) {
-        this.logger.error(
-          `Penalty accrual failed for ${loan.loanNumber}: ${err}`,
-        );
+      // ---- Which installments are currently past due and still unpaid? ----
+      const overdueInstallments = loan.installments.filter(
+        (inst) =>
+          inst.status !== "Paid" &&
+          Number(inst.remainingAmount) > 0 &&
+          inst.dueDate.getTime() < todayDate.getTime(),
+      );
+
+      if (overdueInstallments.length === 0) {
+        skipped++;
+        continue;
       }
+
+      // ---- How many days since the last accrual? (avoid double-accruing) ----
+      const lastAccrued = loan.penaltyLastAccrued
+        ? new Date(loan.penaltyLastAccrued)
+        : null;
+
+      // If we already accrued today, skip (idempotent cron)
+      if (lastAccrued && lastAccrued.getTime() >= todayDate.getTime()) {
+        skipped++;
+        continue;
+      }
+
+      // Days to accrue this run: from last accrual (or first overdue due date)
+      // up to today. Cap at 1 day per run if lastAccrued is null is unsafe —
+      // instead anchor to the earliest overdue due date.
+      const anchorDate =
+        lastAccrued ??
+        overdueInstallments.reduce(
+          (min, inst) => (inst.dueDate < min ? inst.dueDate : min),
+          overdueInstallments[0].dueDate,
+        );
+      const days = Math.max(
+        0,
+        Math.floor((todayDate.getTime() - anchorDate.getTime()) / MS_PER_DAY),
+      );
+
+      if (days <= 0) {
+        skipped++;
+        continue;
+      }
+
+      // ---- Penalty rate by repayment frequency ----
+      const annualRatePct =
+        loan.repaymentFrequency === "Monthly" ||
+        loan.repaymentFrequency === "Weekly" ||
+        loan.repaymentFrequency === "Biweekly"
+          ? PENALTY_RATE_DAILY
+          : PENALTY_RATE_OTHER;
+
+      // Daily rate as a decimal fraction
+      const dailyRate = annualRatePct / 100 / 365;
+
+      // ---- Penalty base: overdue principal+interest remaining ----
+      const penaltyBase = overdueInstallments.reduce(
+        (sum, inst) => sum + Number(inst.remainingAmount),
+        0,
+      );
+
+      if (penaltyBase <= 0) {
+        skipped++;
+        continue;
+      }
+
+      // Penalty for `days` days, on the overdue base
+      const delta = roundTo(penaltyBase * dailyRate * days);
+
+      if (delta <= 0) {
+        skipped++;
+        continue;
+      }
+
+      // ---- Persist atomically: penaltyAmount + outstandingBalance + account mirror ----
+      // outstandingBalance INCLUDES penalty (by your definition), so all three
+      // must grow by the same delta. If any drifts, the read path and the
+      // account mirror disagree.
+      await this.prisma.$transaction(async (tx) => {
+        await tx.loan.update({
+          where: { id: loan.id },
+          data: {
+            penaltyAmount: { increment: delta },
+            outstandingBalance: { increment: delta }, // FIX: penalty is inside outstanding
+            penaltyLastAccrued: todayDate,
+          },
+        });
+
+        if (loan.accountId) {
+          await tx.loanAccount.update({
+            where: { id: loan.accountId },
+            data: { remainingBalance: { increment: delta } }, // keep mirror in sync
+          });
+        }
+      });
+
+      accrued++;
     }
 
-    this.logger.log(`Penalty accrual complete. Updated: ${updated}`);
+    this.logger.log(
+      `Penalty accrual complete. Accrued: ${accrued}, Skipped: ${skipped}`,
+    );
 
-    if (updated > 0) {
-      await this.eventBus.publish({
-        type: "loans.changed",
-        payload: {
-          action: "penalty_accrued",
-          updated,
-          source: "penalty-cron",
-        },
-      });
-      await this.eventBus.publish({
-        type: "stats.changed",
-        payload: { source: "penalty-cron", updated },
-      });
-    }
+    await this.eventBus.publish({
+      type: "stats.changed",
+      payload: { source: "penalty-accrual", accrued, skipped },
+    });
   }
 
   // ---------------------------------------------------------------------------

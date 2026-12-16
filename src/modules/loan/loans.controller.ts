@@ -46,6 +46,7 @@ import {
 import { PresignDocumentDto, AttachDocumentDto } from "./dto/loan-document.dto";
 import { KYCPayload } from "../../shared/types";
 import { OverdueService } from "./overdue.service";
+import { RecomputeOutstandingDto } from "./dto/recompute-outstanding.dto";
 
 /**
  * Loan lifecycle endpoints. All routes require a valid JWT; disbursement,
@@ -563,5 +564,22 @@ export class LoansController {
   async remove(@Param("id") id: string) {
     await this.loansService.remove(id);
     return ok(null, "Loan deleted");
+  }
+
+  /**
+   * POST /loans/recompute-outstanding
+   *
+   * Maintenance endpoint — recomputes every loan's outstandingBalance
+   * from the installment ledger + penaltyAmount, and (optionally) syncs
+   * the linked LoanAccount.remainingBalance.
+   *
+   * Use dryRun=true first to preview changes.
+   *
+   * Recommended: restrict to admin role.
+   */
+  @Post("recompute-outstanding")
+  @Roles("admin")
+  async recomputeOutstanding(@Body() dto: RecomputeOutstandingDto) {
+    return this.loansService.recomputeAllOutstanding(dto);
   }
 }
