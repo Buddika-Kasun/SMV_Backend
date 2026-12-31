@@ -1,10 +1,37 @@
-import { Injectable, Logger } from "@nestjs/common";
-import { Cron, CronExpression } from "@nestjs/schedule";
+import {
+  BadRequestException,
+  Injectable,
+  Logger,
+  NotFoundException,
+} from "@nestjs/common";
+import { Cron } from "@nestjs/schedule";
 import { PrismaService } from "../../config/prisma.service";
 import { SmsService } from "../sms/sms.service";
 import { todayISO } from "../../common/utils/dates";
 import { roundTo } from "../../common/utils/financial";
 import { EventBusService } from "../event/event-bus.service";
+
+/** How many days between overdue reminder SMS messages. */
+const SMS_REMINDER_INTERVAL_DAYS = 7;
+
+/** Marker embedded in the SMS body so we can identify overdue reminders. */
+const OVERDUE_SMS_MARKER = "overdue installment";
+
+/** Annual penalty rate (%) by repayment frequency. */
+const PENALTY_RATE_DAILY = 5 * 12;
+const PENALTY_RATE_OTHER = 5 * 12;
+
+/**
+ * Grace period (days) after the due date before penalty starts accruing.
+ *
+ * With GRACE = 3 and the "first penalty on day 3 after due" rule:
+ *   due 12/10 → penalty starts 12/13 (effectiveDays = 1 on 12/13).
+ */
+const PENALTY_GRACE_DAYS = 3;
+
+const MS_PER_DAY = 1000 * 60 * 60 * 24;
+
+type OverdueProcessResult = "No change" | "Marked overdue" | "Reverted active";
 
 @Injectable()
 export class OverdueService {
@@ -16,11 +43,12 @@ export class OverdueService {
     private readonly eventBus: EventBusService,
   ) {}
 
-  /**
-   * Runs every day at 06:00 (just after midnight).
-   * Marks overdue installments, updates loan status, sends SMS alerts.
-   */
-  @Cron("0 6 * * *", {
+  // ---------------------------------------------------------------------------
+  // Cron 1 — Overdue check (07:00 Asia/Colombo)
+  //   Marks loans Overdue / reverts to Active, sends reminder SMS.
+  //   Does NOT touch balances — penalty accrual is Cron 2.
+  // ---------------------------------------------------------------------------
+  @Cron("0 7 * * *", {
     name: "overdue-check",
     timeZone: "Asia/Colombo",
   })
@@ -29,7 +57,6 @@ export class OverdueService {
 
     const today = todayISO();
 
-    // Find loans that are Active (not settled, not pre-disbursement)
     const activeLoans = await this.prisma.loan.findMany({
       where: {
         status: { in: ["Active", "Overdue"] },
@@ -44,19 +71,227 @@ export class OverdueService {
 
     this.logger.log(`Checking ${activeLoans.length} active loan(s)`);
 
+    let marked = 0;
+    let reverted = 0;
+    let smsSent = 0;
+
     for (const loan of activeLoans) {
-      await this.processLoanOverdue(loan, today);
+      const result = await this.processLoanOverdue(loan, today);
+      if (result.status === "Marked overdue") marked++;
+      else if (result.status === "Reverted active") reverted++;
+      if (result.smsSent) smsSent++;
     }
 
-    this.logger.log("Overdue check complete.");
+    this.logger.log(
+      `Overdue check complete. Marked: ${marked}, Reverted: ${reverted}, SMS sent: ${smsSent}`,
+    );
+
+    await this.eventBus.publish({
+      type: "stats.changed",
+      payload: { source: "overdue-cron", marked, reverted, smsSent },
+    });
   }
 
-  /**
-   * Process a single loan: find overdue installments, mark them,
-   * update status, send SMS.
-   */
-  private async processLoanOverdue(loan: any, today: string): Promise<void> {
-    // Find installments past their due date that aren't fully paid
+  // ---------------------------------------------------------------------------
+  // Cron 2 — Daily penalty accrual (07:05 Asia/Colombo, right after Cron 1)
+  //   Increments penaltyAmount + outstandingBalance + account mirror
+  //   by the same delta, atomically. Applies grace period.
+  // ---------------------------------------------------------------------------
+  @Cron("5 7 * * *", {
+    name: "overdue-penalty-accrual",
+    timeZone: "Asia/Colombo",
+  })
+  async handlePenaltyAccrual(): Promise<void> {
+    this.logger.log("Running daily penalty accrual...");
+
+    const today = todayISO();
+    const todayDate = new Date(today + "T00:00:00Z");
+
+    const overdueLoans = await this.prisma.loan.findMany({
+      where: { status: "Overdue" },
+      include: {
+        installments: {
+          orderBy: { installmentNumber: "asc" },
+        },
+      },
+    });
+
+    this.logger.log(
+      `Accruing penalty for ${overdueLoans.length} overdue loan(s)`,
+    );
+
+    let accrued = 0;
+    let skipped = 0;
+
+    for (const loan of overdueLoans) {
+      try {
+        const didAccrue = await this.accruePenaltyForLoan(loan, todayDate);
+        if (didAccrue) accrued++;
+        else skipped++;
+      } catch (err) {
+        this.logger.error(
+          `Penalty accrual failed for ${loan.loanNumber}: ${err}`,
+        );
+        skipped++;
+      }
+    }
+
+    this.logger.log(
+      `Penalty accrual complete. Accrued: ${accrued}, Skipped: ${skipped}`,
+    );
+
+    await this.eventBus.publish({
+      type: "stats.changed",
+      payload: { source: "penalty-accrual", accrued, skipped },
+    });
+
+    if (accrued > 0) {
+      await this.eventBus.publish({
+        type: "loans.changed",
+        payload: { action: "penalty_accrued", accrued },
+      });
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Penalty accrual for one loan — incremental, grace-aware, atomic.
+  //
+  // Returns true if a penalty increment was written.
+  // ---------------------------------------------------------------------------
+  private async accruePenaltyForLoan(
+    loan: any,
+    todayDate: Date,
+  ): Promise<boolean> {
+    // ---- 1. Overdue installments (past due, not fully paid) ----
+    const overdueInstallments = (loan.installments ?? []).filter(
+      (inst: any) =>
+        inst.status !== "Paid" &&
+        Number(inst.remainingAmount) > 0 &&
+        new Date(inst.dueDate).getTime() < todayDate.getTime(),
+    );
+
+    if (overdueInstallments.length === 0) {
+      return false;
+    }
+
+    // ---- 2. Idempotency: already accrued today? ----
+    const lastAccrued = loan.penaltyLastAccrued
+      ? new Date(loan.penaltyLastAccrued)
+      : null;
+
+    if (lastAccrued && lastAccrued.getTime() >= todayDate.getTime()) {
+      return false;
+    }
+
+    // ---- 3. Grace period: penalty starts on (earliestDue + GRACE - 1) ----
+    //
+    //   due 12/10, GRACE 3 → penaltyStart = 12/13
+    //   (i.e. 12/10 + 3 days − 1 day). On 12/13 effectiveDays = 1.
+    const earliestDue = overdueInstallments.reduce(
+      (min: Date, inst: any) =>
+        new Date(inst.dueDate).getTime() < min.getTime()
+          ? new Date(inst.dueDate)
+          : min,
+      new Date(overdueInstallments[0].dueDate),
+    );
+
+    const penaltyStartDate = new Date(
+      earliestDue.getTime() + (PENALTY_GRACE_DAYS - 1) * MS_PER_DAY,
+    );
+
+    if (todayDate.getTime() < penaltyStartDate.getTime()) {
+      // Still inside grace period — no penalty yet.
+      return false;
+    }
+
+    // ---- 4. Days to accrue this run ----
+    //
+    //   Anchor to lastAccrued if it's after penaltyStart, otherwise to
+    //   penaltyStart. This ensures the very first run starts counting from
+    //   the grace-end boundary, not from the due date.
+    const anchorDate =
+      lastAccrued && lastAccrued.getTime() > penaltyStartDate.getTime()
+        ? lastAccrued
+        : penaltyStartDate;
+
+    // If we're on penaltyStartDate itself, accrue 1 day (the first penalty day).
+    // Otherwise accrue whole days between anchor and today.
+    let days: number;
+    if (todayDate.getTime() === penaltyStartDate.getTime()) {
+      days = 1;
+    } else {
+      days = Math.max(
+        0,
+        Math.floor((todayDate.getTime() - anchorDate.getTime()) / MS_PER_DAY),
+      );
+    }
+
+    if (days <= 0) {
+      return false;
+    }
+
+    // ---- 5. Rate by repayment frequency ----
+    const annualRatePct =
+      loan.repaymentFrequency === "Daily"
+        ? PENALTY_RATE_DAILY
+        : PENALTY_RATE_OTHER;
+
+    const dailyRate = annualRatePct / 100 / 365;
+
+    // ---- 6. Penalty base: overdue principal + interest remaining ----
+    const penaltyBase = roundTo(
+      overdueInstallments.reduce(
+        (sum: number, inst: any) => sum + Number(inst.remainingAmount),
+        0,
+      ),
+    );
+
+    if (penaltyBase <= 0) {
+      return false;
+    }
+
+    // ---- 7. Delta for this run ----
+    const delta = roundTo(penaltyBase * dailyRate * days);
+
+    if (delta <= 0) {
+      return false;
+    }
+
+    // ---- 8. Persist atomically: penalty + outstanding + account mirror ----
+    await this.prisma.$transaction(async (tx) => {
+      await tx.loan.update({
+        where: { id: loan.id },
+        data: {
+          penaltyAmount: { increment: delta },
+          outstandingBalance: { increment: delta }, // penalty is inside outstanding
+          penaltyLastAccrued: todayDate,
+        },
+      });
+
+      if (loan.accountId) {
+        await tx.loanAccount.update({
+          where: { id: loan.accountId },
+          data: { remainingBalance: { increment: delta } },
+        });
+      }
+    });
+
+    this.logger.log(
+      `Loan ${loan.loanNumber}: +${delta} penalty ` +
+        `(base ${penaltyBase}, ${days}d @ ${annualRatePct}% p.a., ` +
+        `${overdueInstallments.length} overdue inst.)`,
+    );
+
+    return true;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Process a single loan — status transitions + reminder SMS
+  // ---------------------------------------------------------------------------
+  private async processLoanOverdue(
+    loan: any,
+    today: string,
+  ): Promise<{ status: OverdueProcessResult; smsSent: boolean }> {
     const overdueInstallments = loan.installments.filter(
       (inst: any) =>
         inst.status !== "Paid" &&
@@ -64,21 +299,39 @@ export class OverdueService {
         new Date(inst.dueDate).toISOString().slice(0, 10) < today,
     );
 
+    // ---------------------------------------------------------
+    // Case 1: No overdue installments
+    // ---------------------------------------------------------
     if (overdueInstallments.length === 0) {
-      // No overdue installments — if loan was marked Overdue, revert to Active
       if (loan.status === "Overdue") {
         await this.prisma.loan.update({
           where: { id: loan.id },
           data: { status: "Active" },
         });
+
         this.logger.log(
           `Loan ${loan.loanNumber} reverted to Active (all caught up)`,
         );
+
+        await this.eventBus.publish({
+          type: "loans.changed",
+          payload: {
+            action: "Reverted active",
+            loanId: loan.id,
+            loanNumber: loan.loanNumber,
+            source: "overdue-cron",
+          },
+        });
+
+        return { status: "Reverted active", smsSent: false };
       }
-      return;
+
+      return { status: "No change", smsSent: false };
     }
 
-    // Calculate total overdue amount
+    // ---------------------------------------------------------
+    // Case 2: There are overdue installments
+    // ---------------------------------------------------------
     const totalOverdueAmount = roundTo(
       overdueInstallments.reduce(
         (sum: number, inst: any) => sum + Number(inst.remainingAmount),
@@ -91,53 +344,118 @@ export class OverdueService {
       .slice(0, 10);
     const oldestInstallmentNumber = overdueInstallments[0].installmentNumber;
 
-    // Update installments to Overdue status
     for (const inst of overdueInstallments) {
-      if (inst.status === "Overdue") continue; // already marked
+      if (inst.status === "Overdue") continue;
 
       await this.prisma.installment.update({
         where: { id: inst.id },
-        data: {
-          status: "Overdue",
-          // Optionally apply late fee here
-          // lateFee: calculateLateFee(inst, today),
-        },
+        data: { status: "Overdue" },
       });
     }
 
-    // Update loan status to Overdue
-    if (loan.status !== "Overdue") {
+    const transitionedToOverdue = loan.status !== "Overdue";
+
+    if (transitionedToOverdue) {
       await this.prisma.loan.update({
         where: { id: loan.id },
         data: { status: "Overdue" },
       });
+
       this.logger.log(
         `Loan ${loan.loanNumber} marked Overdue — ${overdueInstallments.length} installment(s), LKR ${totalOverdueAmount.toLocaleString()}`,
       );
+
+      await this.eventBus.publish({
+        type: "loans.changed",
+        payload: {
+          action: "Marked overdue",
+          loanId: loan.id,
+          loanNumber: loan.loanNumber,
+          overdueCount: overdueInstallments.length,
+          overdueAmount: totalOverdueAmount,
+          source: "overdue-cron",
+        },
+      });
     }
 
-    // Send SMS notification
-    await this.sendOverdueSms(
+    // ---------------------------------------------------------
+    // SMS reminder — first overdue OR 7 days since the last one
+    // ---------------------------------------------------------
+    const smsSent = await this.maybeSendOverdueSms(
       loan,
       totalOverdueAmount,
       earliestDueDate,
       oldestInstallmentNumber,
+      transitionedToOverdue,
     );
+
+    return {
+      status: transitionedToOverdue ? "Marked overdue" : "No change",
+      smsSent,
+    };
   }
 
-  /**
-   * Send overdue SMS to customer.
-   */
+  // ---------------------------------------------------------------------------
+  // Decide whether to send the SMS (no schema change — reads SMSLog)
+  // ---------------------------------------------------------------------------
+  private async maybeSendOverdueSms(
+    loan: any,
+    amount: number,
+    dueDate: string,
+    installmentNumber: number,
+    justBecameOverdue: boolean,
+  ): Promise<boolean> {
+    const now = new Date();
+
+    const lastOverdueSms = await this.prisma.sMSLog.findFirst({
+      where: {
+        loanId: loan.id,
+        message: { contains: OVERDUE_SMS_MARKER, mode: "insensitive" },
+      },
+      orderBy: { createdAt: "desc" },
+      select: { createdAt: true },
+    });
+
+    const lastSentAt = lastOverdueSms?.createdAt ?? null;
+
+    // First-time overdue → always send immediately
+    if (justBecameOverdue) {
+      return this.sendOverdueSms(loan, amount, dueDate, installmentNumber);
+    }
+
+    // Already overdue — enforce 7-day throttle
+    if (lastSentAt) {
+      const daysSinceLast = (now.getTime() - lastSentAt.getTime()) / MS_PER_DAY;
+
+      if (daysSinceLast < SMS_REMINDER_INTERVAL_DAYS) {
+        this.logger.log(
+          `Skipping SMS for ${loan.loanNumber} — last reminder ${Math.floor(
+            daysSinceLast,
+          )}d ago (interval ${SMS_REMINDER_INTERVAL_DAYS}d)`,
+        );
+        return false;
+      }
+    }
+
+    return this.sendOverdueSms(loan, amount, dueDate, installmentNumber);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Send SMS via the gateway (SmsService already logs to SMSLog)
+  // ---------------------------------------------------------------------------
   private async sendOverdueSms(
     loan: any,
     amount: number,
     dueDate: string,
     installmentNumber: number,
-  ): Promise<void> {
+  ): Promise<boolean> {
     try {
       const message =
         `Dear ${loan.customer.fullName}, your loan ${loan.loanNumber} ` +
-        `has an overdue installment #${installmentNumber} of LKR ${amount.toLocaleString("en-LK", { minimumFractionDigits: 2 })} ` +
+        `has an overdue installment #${installmentNumber} of LKR ${amount.toLocaleString(
+          "en-LK",
+          { minimumFractionDigits: 2 },
+        )} ` +
         `due on ${dueDate}. Please settle at your earliest. SMV Holdings.`;
 
       await this.sms.send({
@@ -149,24 +467,227 @@ export class OverdueService {
       });
 
       this.logger.log(`Overdue SMS sent to ${loan.customer.phone}`);
+      return true;
     } catch (error) {
       this.logger.error(
         `Failed to send overdue SMS for ${loan.loanNumber}: ${error}`,
       );
+      return false;
     }
   }
 
-  /**
-   * Manual trigger for testing (call from controller or CLI).
-   */
-  async runNow(): Promise<{ processed: number }> {
-    const before = await this.prisma.loan.count({
-      where: { status: "Overdue" },
+  // ---------------------------------------------------------------------------
+  // Manual trigger (controller / CLI)
+  // ---------------------------------------------------------------------------
+  async runNow(): Promise<{
+    marked: number;
+    reverted: number;
+    smsSent: number;
+  }> {
+    this.logger.log("Manual overdue check triggered");
+
+    const today = todayISO();
+
+    const activeLoans = await this.prisma.loan.findMany({
+      where: { status: { in: ["Active", "Overdue"] } },
+      include: {
+        customer: true,
+        installments: { orderBy: { installmentNumber: "asc" } },
+      },
     });
-    await this.handleOverdueCheck();
-    const after = await this.prisma.loan.count({
-      where: { status: "Overdue" },
+
+    let marked = 0;
+    let reverted = 0;
+    let smsSent = 0;
+
+    for (const loan of activeLoans) {
+      const result = await this.processLoanOverdue(loan, today);
+      if (result.status === "Marked overdue") marked++;
+      else if (result.status === "Reverted active") reverted++;
+      if (result.smsSent) smsSent++;
+    }
+
+    await this.handlePenaltyAccrual();
+
+    await this.eventBus.publish({
+      type: "stats.changed",
+      payload: { source: "overdue-manual", marked, reverted, smsSent },
     });
-    return { processed: after - before };
+
+    this.logger.log(
+      `Manual run complete. Marked: ${marked}, Reverted: ${reverted}, SMS sent: ${smsSent}`,
+    );
+
+    return { marked, reverted, smsSent };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Manual trigger — overdue check for ONE loan on a given date
+  // ---------------------------------------------------------------------------
+  async runOverdueCheckForLoan(
+    loanId: string,
+    date?: string,
+  ): Promise<{
+    loanId: string;
+    date: string;
+    status: OverdueProcessResult;
+    smsSent: boolean;
+  }> {
+    const today = (date ?? todayISO()).slice(0, 10);
+
+    this.logger.log(`Manual overdue check for loan ${loanId} on ${today}`);
+
+    const loan = await this.prisma.loan.findUnique({
+      where: { id: loanId },
+      include: {
+        customer: true,
+        installments: { orderBy: { installmentNumber: "asc" } },
+      },
+    });
+
+    if (!loan) {
+      throw new NotFoundException("Loan not found");
+    }
+
+    // Only Active / Overdue loans are eligible for the overdue check.
+    if (loan.status !== "Active" && loan.status !== "Overdue") {
+      throw new BadRequestException(
+        `Loan status ${loan.status} is not eligible for overdue check`,
+      );
+    }
+
+    const result = await this.processLoanOverdue(loan, today);
+
+    await this.eventBus.publish({
+      type: "stats.changed",
+      payload: {
+        source: "overdue-manual-loan",
+        loanId,
+        date: today,
+        marked: result.status === "Marked overdue" ? 1 : 0,
+        reverted: result.status === "Reverted active" ? 1 : 0,
+        smsSent: result.smsSent ? 1 : 0,
+      },
+    });
+
+    this.logger.log(
+      `Manual overdue check done for ${loan.loanNumber} on ${today}: ` +
+        `${result.status}${result.smsSent ? " (SMS sent)" : ""}`,
+    );
+
+    return {
+      loanId,
+      date: today,
+      status: result.status,
+      smsSent: result.smsSent,
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Manual trigger — penalty accrual for ONE loan on a given date
+  // ---------------------------------------------------------------------------
+  async accruePenaltyForLoanOnDate(
+    loanId: string,
+    date?: string,
+  ): Promise<{
+    loanId: string;
+    date: string;
+    accrued: boolean;
+  }> {
+    const today = (date ?? todayISO()).slice(0, 10);
+    const todayDate = new Date(today + "T00:00:00Z");
+
+    this.logger.log(`Manual penalty accrual for loan ${loanId} on ${today}`);
+
+    const loan = await this.prisma.loan.findUnique({
+      where: { id: loanId },
+      include: {
+        installments: { orderBy: { installmentNumber: "asc" } },
+      },
+    });
+
+    if (!loan) {
+      throw new NotFoundException("Loan not found");
+    }
+
+    // Penalty only accrues on Overdue loans.
+    if (loan.status !== "Overdue") {
+      throw new BadRequestException(
+        `Loan status ${loan.status} is not eligible for penalty accrual`,
+      );
+    }
+
+    const accrued = await this.accruePenaltyForLoan(loan, todayDate);
+
+    await this.eventBus.publish({
+      type: "stats.changed",
+      payload: {
+        source: "penalty-manual-loan",
+        loanId,
+        date: today,
+        accrued: accrued ? 1 : 0,
+      },
+    });
+
+    if (accrued) {
+      await this.eventBus.publish({
+        type: "loans.changed",
+        payload: {
+          action: "penalty_accrued",
+          loanId,
+          date: today,
+          source: "penalty-manual-loan",
+        },
+      });
+    }
+
+    this.logger.log(
+      `Manual penalty accrual done for ${loan.loanNumber} on ${today}: ` +
+        `${accrued ? "accrued" : "no change"}`,
+    );
+
+    return { loanId, date: today, accrued };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Manual trigger — BOTH overdue check + penalty accrual for ONE loan
+  //   Convenience: runs the check first (so the loan flips to Overdue),
+  //   then accrues penalty on the same date.
+  // ---------------------------------------------------------------------------
+  async runAllForLoan(
+    loanId: string,
+    date?: string,
+  ): Promise<{
+    loanId: string;
+    date: string;
+    overdueCheck: { status: OverdueProcessResult; smsSent: boolean };
+    penalty: { accrued: boolean };
+  }> {
+    const today = (date ?? todayISO()).slice(0, 10);
+
+    const overdueCheck = await this.runOverdueCheckForLoan(loanId, today);
+
+    // Re-fetch status after the check — the loan may have just become Overdue.
+    const fresh = await this.prisma.loan.findUnique({
+      where: { id: loanId },
+      select: { status: true },
+    });
+
+    let penalty = { accrued: false };
+
+    if (fresh?.status === "Overdue") {
+      const p = await this.accruePenaltyForLoanOnDate(loanId, today);
+      penalty = { accrued: p.accrued };
+    }
+
+    return {
+      loanId,
+      date: today,
+      overdueCheck: {
+        status: overdueCheck.status,
+        smsSent: overdueCheck.smsSent,
+      },
+      penalty,
+    };
   }
 }
