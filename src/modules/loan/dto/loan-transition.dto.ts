@@ -5,6 +5,7 @@ import {
   IsObject,
   IsOptional,
   IsString,
+  Matches,
   Min,
 } from "class-validator";
 import { ApiProperty, ApiPropertyOptional } from "@nestjs/swagger";
@@ -49,6 +50,13 @@ export class DisburseLoanDto {
   @IsNumber()
   @Min(0)
   deductedFee?: number;
+
+  @IsOptional()
+  @IsString()
+  @Matches(/^\d{4}-\d{2}-\d{2}$/, {
+    message: "date must be YYYY-MM-DD",
+  })
+  date?: string;
 }
 
 export class UpdateKYCDto {

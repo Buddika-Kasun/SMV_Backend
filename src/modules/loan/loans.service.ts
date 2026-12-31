@@ -1165,6 +1165,7 @@ export class LoansService {
   //   return this.getOne(loan.id);
   // }
 
+  /*
   async disburse(
     id: string,
     auth: AuthedUser,
@@ -1202,8 +1203,14 @@ export class LoansService {
     // Net amount actually disbursed to the customer
     const disbursedAmount = requestedAmount - deductedFee;
     const officerId = (auth as any).sub || (auth as any).id;
-    const now = new Date();
-    const disbursedDateISO = now.toISOString().slice(0, 10);
+
+    // ---- Disbursement date: body.date if provided, else today ----
+    const todayStr = new Date().toISOString().slice(0, 10);
+    const disbursedDateISO = body.date ? body.date.slice(0, 10) : todayStr;
+
+    // Build a Date anchored to the chosen disbursement date (UTC midnight).
+    // Used for loan.disbursedDate so the stored timestamp matches the schedule.
+    const disbursedDate = new Date(disbursedDateISO + "T00:00:00Z");
 
     // ---- Regenerate the schedule anchored to the disbursement date ----
     const schedule = generateSchedule({
@@ -1227,7 +1234,7 @@ export class LoansService {
           disbursedAmount,
           processingFee: deductedFee, // persist the final deducted fee
           outstandingBalance: totalPayable, // if you track outstanding principal + interest
-          disbursedDate: now,
+          disbursedDate,
           disbursedById: officerId,
         },
       });
@@ -1242,7 +1249,7 @@ export class LoansService {
 
         // Skip if the installment has already been paid (edge case, shouldn't
         // happen before disbursement, but safe to guard)
-        if (existing.status === "Paid") continue;
+        // if (existing.status === "Paid") continue;
 
         await tx.installment.update({
           where: { id: existing.id },
@@ -1319,6 +1326,210 @@ export class LoansService {
     // if (body.notes) { ... }
 
     // Re-fetch with full relations for the response
+    const updated = await this.prisma.loan.findUnique({
+      where: { id },
+      include: {
+        customer: true,
+        installments: { orderBy: { installmentNumber: "asc" } },
+        account: true,
+        guarantor: true,
+      },
+    });
+
+    await this.eventBus.publish({
+      type: "loans.changed",
+      payload: { action: "disbursed", loanId: id },
+    });
+    await this.eventBus.publish({
+      type: "stats.changed",
+      payload: {},
+    });
+
+    return await this.formatLoanResponse(updated);
+  }
+  */
+
+  async disburse(
+    id: string,
+    auth: AuthedUser,
+    body: DisburseLoanDto,
+  ): Promise<any> {
+    const loan = await this.prisma.loan.findUnique({
+      where: { id },
+      include: { customer: true, installments: true, account: true },
+    });
+
+    if (!loan) throw new NotFoundException("Loan not found");
+    if (loan.status !== "Approved_Pending_Disbursement") {
+      throw new BadRequestException(
+        "Loan must be Approved - Pending Disbursement to disburse",
+      );
+    }
+
+    const requestedAmount = Number(loan.requestedAmount);
+
+    const deductedFee =
+      body.deductedFee !== undefined
+        ? Number(body.deductedFee)
+        : Number(loan.processingFee);
+
+    if (deductedFee < 0) {
+      throw new BadRequestException("Deducted fee cannot be negative");
+    }
+    if (deductedFee > requestedAmount) {
+      throw new BadRequestException(
+        "Deducted fee cannot exceed the requested amount",
+      );
+    }
+
+    const disbursedAmount = requestedAmount - deductedFee;
+    const officerId = (auth as any).sub || (auth as any).id;
+
+    // ---- Disbursement date: body.date if provided, else today ----
+    const todayStr = new Date().toISOString().slice(0, 10);
+    const disbursedDateISO = body.date ? body.date.slice(0, 10) : todayStr;
+    const disbursedDate = new Date(disbursedDateISO + "T00:00:00Z");
+
+    // ---- Regenerate the schedule anchored to the disbursement date ----
+    const schedule = generateSchedule({
+      principal: requestedAmount,
+      annualRatePct: Number(loan.interestRatePerAnnum),
+      termMonths: loan.termMonths,
+      frequency: loan.repaymentFrequency as RepaymentFrequency,
+      method: loan.interestMethod as InterestMethod,
+      startDate: disbursedDateISO,
+    });
+
+    const totalInterest = schedule.totalInterest;
+    const totalPayable = roundTo(disbursedAmount + totalInterest);
+
+    await this.prisma.$transaction(async (tx) => {
+      // =========================================================================
+      // 0. WIPE ALL HISTORICAL DATA for this loan — clean slate
+      // =========================================================================
+
+      // 0a. Delete penalty payment history
+      await tx.penaltyPayment.deleteMany({
+        where: { loanId: id },
+      });
+
+      // 0b. Delete payment history
+      await tx.payment.deleteMany({
+        where: { loanId: id },
+      });
+
+      // 0c. Delete all installments (recreated fresh below)
+      await tx.installment.deleteMany({
+        where: { loanId: id },
+      });
+
+      // =========================================================================
+      // 1. Reset the loan to a clean Active state
+      // =========================================================================
+      await tx.loan.update({
+        where: { id },
+        data: {
+          status: "Active",
+          disbursedAmount,
+          processingFee: deductedFee,
+          outstandingBalance: totalPayable,
+
+          // ---- Reset all accumulated fields ----
+          totalPaidAmount: 0,
+          penaltyAmount: 0,
+          penaltyLastAccrued: null,
+          settledDate: null,
+          earlySettlementQuote: Prisma.JsonNull, // reset JSON column
+          nextDueDate: null,
+          nextDueAmount: null,
+
+          // ---- Disbursement metadata ----
+          disbursedDate,
+          disbursedById: officerId,
+        },
+      });
+
+      // =========================================================================
+      // 2. Create FRESH installments from the new schedule
+      // =========================================================================
+      await tx.installment.createMany({
+        data: schedule.installments.map((inst) => ({
+          loanId: id,
+          installmentNumber: inst.installmentNumber,
+          dueDate: new Date(inst.dueDate),
+          principalAmount: inst.principalAmount,
+          interestAmount: inst.interestAmount,
+          totalInstallment: inst.totalInstallment,
+          paidAmount: 0,
+          remainingAmount: inst.totalInstallment,
+          status: "Pending",
+          lateFee: 0,
+          paidPrincipal: 0,
+          paidInterest: 0,
+          lateFeePaid: 0,
+          paidDate: null,
+        })),
+      });
+
+      // =========================================================================
+      // 3. Reset / create the linked LoanAccount
+      // =========================================================================
+      if (loan.accountId) {
+        await tx.loanAccount.update({
+          where: { id: loan.accountId },
+          data: {
+            disbursedAmount,
+            interestAmount: totalInterest,
+            totalCollected: 0,
+            remainingBalance: totalPayable,
+          },
+        });
+      } else {
+        const account = await tx.loanAccount.create({
+          data: {
+            accountNumber: loan.accountNumber,
+            disbursedAmount,
+            interestAmount: totalInterest,
+            totalCollected: 0,
+            remainingBalance: totalPayable,
+          },
+        });
+        await tx.loan.update({
+          where: { id },
+          data: { accountId: account.id },
+        });
+      }
+    });
+
+    // ---------- Re-fetch with updated installments ----------
+    const freshLoan = await this.prisma.loan.findUnique({
+      where: { id },
+      include: {
+        customer: true,
+        installments: { orderBy: { installmentNumber: "asc" } },
+        account: true,
+        guarantor: true,
+      },
+    });
+
+    // ---------- SMS alert (best-effort) ----------
+    let smsResult: {
+      status: string;
+      recipient: string;
+      message: string;
+    } | null = null;
+    try {
+      smsResult = await this.smsDisbursementAlert(freshLoan, disbursedAmount);
+    } catch (err) {
+      console.error("Disbursement SMS send failed:", err);
+    }
+
+    try {
+      await this.smsGuarantorDisbursementAlert(freshLoan);
+    } catch (err) {
+      console.error("Disbursement SMS to guarantor failed:", err);
+    }
+
     const updated = await this.prisma.loan.findUnique({
       where: { id },
       include: {
