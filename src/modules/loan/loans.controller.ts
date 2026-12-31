@@ -47,6 +47,7 @@ import { PresignDocumentDto, AttachDocumentDto } from "./dto/loan-document.dto";
 import { KYCPayload } from "../../shared/types";
 import { OverdueService } from "./overdue.service";
 import { RecomputeOutstandingDto } from "./dto/recompute-outstanding.dto";
+import { ManualOverdueDto } from "./dto/manual-overdue.dto";
 
 /**
  * Loan lifecycle endpoints. All routes require a valid JWT; disbursement,
@@ -72,6 +73,22 @@ export class LoansController {
   })
   async runOverdueCheck() {
     return ok(await this.overdueService.runNow(), "Overdue check completed");
+  }
+
+  /**
+   * POST /loans/admin/loans/:loanId/run-all
+   * Runs overdue check then penalty accrual for one loan on an optional date.
+   */
+  @Post("admin/:loanId/run-all")
+  @Roles("admin", "manager")
+  async runAllForLoan(
+    @Param("loanId") loanId: string,
+    @Body() dto: ManualOverdueDto,
+  ) {
+    return ok(
+      await this.overdueService.runAllForLoan(loanId, dto.date),
+      "Overdue check completed",
+    );
   }
 
   // ---------------------------------------------------------------------------
