@@ -1,4 +1,9 @@
-import { BadRequestException, Injectable, Logger, NotFoundException } from "@nestjs/common";
+import {
+  BadRequestException,
+  Injectable,
+  Logger,
+  NotFoundException,
+} from "@nestjs/common";
 import { Cron } from "@nestjs/schedule";
 import { PrismaService } from "../../config/prisma.service";
 import { SmsService } from "../sms/sms.service";
@@ -13,16 +18,27 @@ const SMS_REMINDER_INTERVAL_DAYS = 7;
 const OVERDUE_SMS_MARKER = "overdue installment";
 
 /** Annual penalty rate (%) by repayment frequency. */
-const PENALTY_RATE_DAILY = 5 * 12;
-const PENALTY_RATE_OTHER = 10 * 12;
+const PENALTY_RATE_DAILY = 5 * 12; // 60% p.a. for Daily loans
+const PENALTY_RATE_OTHER = 5 * 12; // 60% p.a. for other frequencies
 
 /**
  * Grace period (days) after the due date before penalty starts accruing.
  *
- * With GRACE = 3 and the "first penalty on day 3 after due" rule:
- *   due 12/10 → penalty starts 12/13 (effectiveDays = 1 on 12/13).
+ * Applies to NON-Daily loans only. Daily loans start accruing the day
+ * after the due date (no grace).
+ *
+ * With GRACE = 3 and due 2025-08-23:
+ *   grace ends 2025-08-26 → penalty eligible from 2025-08-26 onward.
+ *   (For monthly loans, the anniversary check then lands the first
+ *    accrual on 2025-09-23 — well past grace.)
  */
 const PENALTY_GRACE_DAYS = 3;
+
+/**
+ * Days per penalty period for monthly accrual.
+ *   delta = base × (annualRate / 100 / 365) × 30
+ */
+const PENALTY_DAYS_PER_MONTH = 30;
 
 const MS_PER_DAY = 1000 * 60 * 60 * 24;
 
@@ -88,16 +104,19 @@ export class OverdueService {
   }
 
   // ---------------------------------------------------------------------------
-  // Cron 2 — Daily penalty accrual (07:05 Asia/Colombo, right after Cron 1)
+  // Cron 2 — Penalty accrual (07:05 Asia/Colombo, right after Cron 1)
+  //   Runs daily. Behaviour per frequency:
+  //     - Daily:   accrues every day (no grace), calendar-day compounding
+  //     - Others:  accrues on the due-day anniversary, monthly compounding
   //   Increments penaltyAmount + outstandingBalance + account mirror
-  //   by the same delta, atomically. Applies grace period.
+  //   by the same delta, atomically.
   // ---------------------------------------------------------------------------
   @Cron("5 7 * * *", {
     name: "overdue-penalty-accrual",
     timeZone: "Asia/Colombo",
   })
   async handlePenaltyAccrual(): Promise<void> {
-    this.logger.log("Running daily penalty accrual...");
+    this.logger.log("Running penalty accrual...");
 
     const today = todayISO();
     const todayDate = new Date(today + "T00:00:00Z");
@@ -112,7 +131,7 @@ export class OverdueService {
     });
 
     this.logger.log(
-      `Accruing penalty for ${overdueLoans.length} overdue loan(s)`,
+      `Checking penalty for ${overdueLoans.length} overdue loan(s)`,
     );
 
     let accrued = 0;
@@ -149,7 +168,14 @@ export class OverdueService {
   }
 
   // ---------------------------------------------------------------------------
-  // Penalty accrual for one loan — incremental, grace-aware, atomic.
+  // Penalty accrual for one loan — frequency-aware, compound, grace-aware.
+  //
+  //   base  = Σ overdue installment.remainingAmount + loan.penaltyAmount
+  //   delta = base × (annualRate / 100 / 365) × periodDays (compounded)
+  //
+  //   Daily loans:   periodDays = 1 per day, calendar-day compounding
+  //   Other loans:   periodDays = 30 per month, accrues on due-day
+  //                  anniversary, grace applies
   //
   // Returns true if a penalty increment was written.
   // ---------------------------------------------------------------------------
@@ -178,10 +204,7 @@ export class OverdueService {
       return false;
     }
 
-    // ---- 3. Grace period: penalty starts on (earliestDue + GRACE - 1) ----
-    //
-    //   due 12/10, GRACE 3 → penaltyStart = 12/13
-    //   (i.e. 12/10 + 3 days − 1 day). On 12/13 effectiveDays = 1.
+    // ---- 3. Earliest overdue installment (anchor) ----
     const earliestDue = overdueInstallments.reduce(
       (min: Date, inst: any) =>
         new Date(inst.dueDate).getTime() < min.getTime()
@@ -190,75 +213,150 @@ export class OverdueService {
       new Date(overdueInstallments[0].dueDate),
     );
 
-    const penaltyStartDate = new Date(
-      earliestDue.getTime() + (PENALTY_GRACE_DAYS - 1) * MS_PER_DAY,
-    );
+    // ---- 4. Base and rate (common to both paths) ----
+    const isDaily = loan.repaymentFrequency === "Daily";
 
-    if (todayDate.getTime() < penaltyStartDate.getTime()) {
-      // Still inside grace period — no penalty yet.
-      return false;
-    }
-
-    // ---- 4. Days to accrue this run ----
-    //
-    //   Anchor to lastAccrued if it's after penaltyStart, otherwise to
-    //   penaltyStart. This ensures the very first run starts counting from
-    //   the grace-end boundary, not from the due date.
-    const anchorDate =
-      lastAccrued && lastAccrued.getTime() > penaltyStartDate.getTime()
-        ? lastAccrued
-        : penaltyStartDate;
-
-    // If we're on penaltyStartDate itself, accrue 1 day (the first penalty day).
-    // Otherwise accrue whole days between anchor and today.
-    let days: number;
-    if (todayDate.getTime() === penaltyStartDate.getTime()) {
-      days = 1;
-    } else {
-      days = Math.max(
-        0,
-        Math.floor((todayDate.getTime() - anchorDate.getTime()) / MS_PER_DAY),
-      );
-    }
-
-    if (days <= 0) {
-      return false;
-    }
-
-    // ---- 5. Rate by repayment frequency ----
-    const annualRatePct =
-      loan.repaymentFrequency === "Daily"
-        ? PENALTY_RATE_DAILY
-        : PENALTY_RATE_OTHER;
+    const annualRatePct = isDaily ? PENALTY_RATE_DAILY : PENALTY_RATE_OTHER;
 
     const dailyRate = annualRatePct / 100 / 365;
 
-    // ---- 6. Penalty base: overdue principal + interest remaining ----
-    const penaltyBase = roundTo(
+    const overduePrincipalInterest = roundTo(
       overdueInstallments.reduce(
         (sum: number, inst: any) => sum + Number(inst.remainingAmount),
         0,
       ),
     );
 
-    if (penaltyBase <= 0) {
+    const outstandingPenalty = roundTo(
+      Math.max(0, Number(loan.penaltyAmount ?? 0)),
+    );
+
+    const startingBase = roundTo(overduePrincipalInterest + outstandingPenalty);
+
+    if (startingBase <= 0) {
       return false;
     }
 
-    // ---- 7. Delta for this run ----
-    const delta = roundTo(penaltyBase * dailyRate * days);
+    // ---- 5a. DAILY loans: accrue every calendar day, no grace ----
+    if (isDaily) {
+      const anchor = lastAccrued ?? earliestDue;
 
-    if (delta <= 0) {
+      const days = Math.max(
+        0,
+        Math.floor((todayDate.getTime() - anchor.getTime()) / MS_PER_DAY),
+      );
+
+      if (days <= 0) {
+        return false;
+      }
+
+      // Day-by-day compounding across the elapsed days
+      let runningBase = startingBase;
+      let totalDelta = 0;
+
+      for (let d = 0; d < days; d++) {
+        const dayDelta = roundTo(runningBase * dailyRate);
+        totalDelta = roundTo(totalDelta + dayDelta);
+        runningBase = roundTo(runningBase + dayDelta);
+      }
+
+      if (totalDelta <= 0) {
+        return false;
+      }
+
+      await this.persistPenalty(
+        loan,
+        todayDate,
+        totalDelta,
+        startingBase,
+        overduePrincipalInterest,
+        outstandingPenalty,
+        `Daily, ${days}d @ ${annualRatePct}% p.a., ${overdueInstallments.length} overdue inst.`,
+      );
+
+      return true;
+    }
+
+    // ---- 5b. NON-DAILY loans: grace + monthly anniversary ----
+    //   Grace: penalty starts after PENALTY_GRACE_DAYS
+    const graceEnd = new Date(
+      earliestDue.getTime() + PENALTY_GRACE_DAYS * MS_PER_DAY,
+    );
+
+    if (todayDate.getTime() < graceEnd.getTime()) {
       return false;
     }
 
-    // ---- 8. Persist atomically: penalty + outstanding + account mirror ----
+    //   Monthly anniversary: accrue only on the due-day-of-month
+    //   e.g. due 2025-08-23 → accrue on 2025-09-23, 2025-10-23, ...
+    const dueDay = earliestDue.getUTCDate();
+
+    if (todayDate.getUTCDate() !== dueDay) {
+      return false;
+    }
+    if (todayDate.getTime() <= earliestDue.getTime()) {
+      return false;
+    }
+
+    // ---- 6. Months elapsed since the last accrual (or earliestDue) ----
+    const anchor = lastAccrued ?? earliestDue;
+
+    const monthsElapsed =
+      (todayDate.getUTCFullYear() - anchor.getUTCFullYear()) * 12 +
+      (todayDate.getUTCMonth() - anchor.getUTCMonth());
+
+    if (monthsElapsed <= 0) {
+      return false;
+    }
+
+    // ---- 7. Compound month by month ----
+    let runningBase = startingBase;
+    let totalDelta = 0;
+
+    for (let m = 0; m < monthsElapsed; m++) {
+      const monthDelta = roundTo(
+        runningBase * dailyRate * PENALTY_DAYS_PER_MONTH,
+      );
+      totalDelta = roundTo(totalDelta + monthDelta);
+      runningBase = roundTo(runningBase + monthDelta);
+    }
+
+    if (totalDelta <= 0) {
+      return false;
+    }
+
+    await this.persistPenalty(
+      loan,
+      todayDate,
+      totalDelta,
+      startingBase,
+      overduePrincipalInterest,
+      outstandingPenalty,
+      `${monthsElapsed} month(s) × ${PENALTY_DAYS_PER_MONTH}d @ ${annualRatePct}% p.a., ${overdueInstallments.length} overdue inst.`,
+    );
+
+    return true;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Shared persistence helper: atomic increment of penalty + outstanding
+  // + account mirror.
+  // ---------------------------------------------------------------------------
+  private async persistPenalty(
+    loan: any,
+    todayDate: Date,
+    delta: number,
+    startingBase: number,
+    overduePrincipalInterest: number,
+    outstandingPenalty: number,
+    detail: string,
+  ): Promise<void> {
     await this.prisma.$transaction(async (tx) => {
       await tx.loan.update({
         where: { id: loan.id },
         data: {
           penaltyAmount: { increment: delta },
-          outstandingBalance: { increment: delta }, // penalty is inside outstanding
+          outstandingBalance: { increment: delta },
           penaltyLastAccrued: todayDate,
         },
       });
@@ -273,11 +371,8 @@ export class OverdueService {
 
     this.logger.log(
       `Loan ${loan.loanNumber}: +${delta} penalty ` +
-        `(base ${penaltyBase}, ${days}d @ ${annualRatePct}% p.a., ` +
-        `${overdueInstallments.length} overdue inst.)`,
+        `(base ${startingBase} = P+I ${overduePrincipalInterest} + existing ${outstandingPenalty}; ${detail})`,
     );
-
-    return true;
   }
 
   // ---------------------------------------------------------------------------
@@ -391,7 +486,7 @@ export class OverdueService {
   }
 
   // ---------------------------------------------------------------------------
-  // Decide whether to send the SMS (no schema change — reads SMSLog)
+  // Decide whether to send the SMS (reads SMSLog)
   // ---------------------------------------------------------------------------
   private async maybeSendOverdueSms(
     loan: any,
@@ -436,7 +531,7 @@ export class OverdueService {
   }
 
   // ---------------------------------------------------------------------------
-  // Send SMS via the gateway (SmsService already logs to SMSLog)
+  // Send SMS via the gateway
   // ---------------------------------------------------------------------------
   private async sendOverdueSms(
     loan: any,
@@ -472,7 +567,7 @@ export class OverdueService {
   }
 
   // ---------------------------------------------------------------------------
-  // Manual trigger (controller / CLI)
+  // Manual trigger — all loans
   // ---------------------------------------------------------------------------
   async runNow(): Promise<{
     marked: number;
@@ -544,7 +639,6 @@ export class OverdueService {
       throw new NotFoundException("Loan not found");
     }
 
-    // Only Active / Overdue loans are eligible for the overdue check.
     if (loan.status !== "Active" && loan.status !== "Overdue") {
       throw new BadRequestException(
         `Loan status ${loan.status} is not eligible for overdue check`,
@@ -605,7 +699,6 @@ export class OverdueService {
       throw new NotFoundException("Loan not found");
     }
 
-    // Penalty only accrues on Overdue loans.
     if (loan.status !== "Overdue") {
       throw new BadRequestException(
         `Loan status ${loan.status} is not eligible for penalty accrual`,
@@ -646,8 +739,6 @@ export class OverdueService {
 
   // ---------------------------------------------------------------------------
   // Manual trigger — BOTH overdue check + penalty accrual for ONE loan
-  //   Convenience: runs the check first (so the loan flips to Overdue),
-  //   then accrues penalty on the same date.
   // ---------------------------------------------------------------------------
   async runAllForLoan(
     loanId: string,
@@ -685,5 +776,4 @@ export class OverdueService {
       penalty,
     };
   }
-
 }
